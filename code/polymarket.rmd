@@ -1,0 +1,159 @@
+---
+title: "polymarket"
+output: html_document
+---
+
+# data prep
+```{r}
+
+# load libraries
+library(jsonlite)
+library(polymarketR)
+library(hoopR)
+library(tidyverse)
+
+```
+
+# list of market slugs
+
+```{r}
+
+
+# abbreviation mapping from ESPN to Polymarket
+abbr_map <- c(
+  ATL = "atl", BOS = "bos", BKN = "bkn", CHA = "cha", CHI = "chi",
+  CLE = "cle", DAL = "dal", DEN = "den", DET = "det", GSW = "gsw",
+  HOU = "hou", IND = "ind", LAC = "lac", LAL = "lal", MEM = "mem",
+  MIA = "mia", MIL = "mil", MIN = "min", NOP = "nop", NYK = "nyk",
+  OKC = "okc", ORL = "orl", PHI = "phi", PHX = "phx", POR = "por",
+  SAC = "sac", SAS = "sas", TOR = "tor", UTA = "uta", WAS = "was"
+)
+schedule_raw <- nba_schedule(season = 2025)
+
+schedule <- schedule_raw %>%
+  filter(season_type_id == 2) %>%
+  mutate(
+    home_poly = tolower(home_team_tricode),
+    away_poly = tolower(away_team_tricode),
+    # away team first, then home team
+    slug = paste0("nba-", away_poly, "-", home_poly, "-",
+                  format(game_date, "%Y-%m-%d"))
+  )
+
+# verify
+"nba-was-cha-2026-01-24" %in% schedule$slug
+
+# grab all slugs from dataframe
+slugs <- schedule$slug
+
+```
+
+
+# get holders
+```{r}
+
+allHoldersList <- list()
+skipped_slugs <- c()
+
+for (i in 1:length(slugs)) {
+  
+  cat(sprintf("[%d/%d] %s\n", i, length(slugs), slugs[i]))
+  
+  # get markets with guard
+  markets <- tryCatch(
+    get_event_markets(slugs[i]) %>%
+      filter(sportsMarketType == 'moneyline'),
+    error = function(e) {
+      cat("  ERROR in get_event_markets:", conditionMessage(e), "\n")
+      return(NULL)
+    }
+  )
+  
+  # skip if no markets found
+  if (is.null(markets) || nrow(markets) == 0) {
+    cat("  SKIPPING: no moneyline markets found\n")
+    skipped_slugs <- c(skipped_slugs, slugs[i])
+    next
+  }
+  
+  n_markets <- nrow(markets)
+  conId <- markets$conditionId[1]
+  
+  # skip if missing clobTokenIds
+  if (is.null(markets$clobTokenIds[1]) || is.na(markets$clobTokenIds[1])) {
+    cat("  SKIPPING: missing clobTokenIds\n")
+    skipped_slugs <- c(skipped_slugs, slugs[i])
+    next
+  }
+  
+  # parse outcomes and tokens with guard
+  outcomes <- tryCatch(fromJSON(markets$outcomes[1]), error = function(e) NULL)
+  tokens   <- tryCatch(fromJSON(markets$clobTokenIds[1]), error = function(e) NULL)
+  volume <- if (!is.null(markets$volume) && length(markets$volume) > 0) {
+      as.numeric(markets$volume[1])
+    } else {
+      NA_real_
+    }  
+  # skip if malformed outcomes/tokens
+  if (is.null(outcomes) || is.null(tokens) || length(outcomes) != length(tokens)) {
+    cat("  SKIPPING: malformed outcomes/tokens\n")
+    skipped_slugs <- c(skipped_slugs, slugs[i])
+    next
+  }
+  
+  # get holders with guard
+  holders <- tryCatch(
+    get_holders(market = conId, limit = 1000),
+    error = function(e) {
+      cat("  ERROR in get_holders:", conditionMessage(e), "\n")
+      return(NULL)
+    }
+  )
+  
+  if (is.null(holders) || nrow(holders) == 0) {
+    cat("  SKIPPING: no holders returned\n")
+    skipped_slugs <- c(skipped_slugs, slugs[i])
+    next
+  }
+  
+  tkns <- data.frame(
+    team      = outcomes,
+    asset     = tokens,
+    n_markets = n_markets,
+    volume    = volume
+  )
+  
+  holders <- left_join(holders, tkns, by = 'asset')
+  holders$slug <- slugs[i]
+  allHoldersList[[i]] <- holders
+  
+  Sys.sleep(0.1)
+}
+
+holderDat <- do.call('bind_rows', allHoldersList)
+
+# review what got skipped
+cat(sprintf("\nSkipped %d slugs:\n", length(skipped_slugs)))
+print(skipped_slugs)
+
+```
+# % missing games
+```{r}
+
+# 92 skipped slugs
+92/1230
+
+```
+
+
+# save data
+```{r}
+
+# write to file
+# write_csv(holderDat, '../data/holders.csv')
+
+# use RDS for github file limit
+saveRDS(holderDat, '../data/holders.rds')
+
+```
+

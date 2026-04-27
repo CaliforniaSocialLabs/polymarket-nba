@@ -1,0 +1,252 @@
+---
+title: "network"
+output: html_document
+---
+
+# data prep
+```{r}
+
+# load libraries
+library(igraph)
+library(ggraph)
+library(tidyverse)
+
+# load data
+# holders <- read_csv('../data/holders.csv')
+holders <- readRDS('../data/holders.rds')
+
+# color palette
+redBlue <- c('#407EC9', '#CE3333')
+cslPal <- c(
+  '#CE3333',  # red
+  '#407EC9',  # light blue
+  '#E8A03E',  # orange
+  '#083D77',  # dark blue
+  '#c2c4c4',  # grey
+  '#17C3B2',  # green
+  '#593C8F',   # purple
+  'green'
+  )
+
+```
+
+# calculate jaccard index for each market
+```{r}
+
+# get top holders
+topHolders <- holders %>%
+  group_by(team, proxyWallet) %>%
+  summarise(total_amount = sum(amount), .groups = 'drop') %>%
+  group_by(team) %>%
+  slice_max(total_amount, n = 100) %>%
+  ungroup()
+
+# aggregate wallets by team (pools across all games)
+teams <- unique(holders$team)
+
+pairsMatrix <- combn(teams, 2) %>% 
+  t() %>%
+  as.data.frame()
+
+
+# empty list for pairs
+pairsList <- list()
+
+
+n_pairs <- as.numeric(nrow(pairsMatrix))
+
+for (i in 1:n_pairs) {
+    
+  t1 <- pairsMatrix$V1[i]
+  t2 <- pairsMatrix$V2[i]
+  
+  
+  tmp1 <- topHolders %>%
+    filter(team == t1)
+  tmp2 <- topHolders %>%
+    filter(team == t2)
+  
+  # calculate jaccard index for team pair
+  intersection <- length(intersect(tmp1$proxyWallet, tmp2$proxyWallet))
+  union <- length(union(tmp1$proxyWallet, tmp2$proxyWallet))
+  jaccard <- intersection / union
+  
+  # add to pairs list
+  out <- data.frame(
+    Source = t1,
+    Target = t2,
+    Weight = jaccard
+  )
+  pairsList[[i]] <- out
+}
+
+# combine into one data
+edgelist <- do.call('bind_rows', pairsList)
+
+
+
+```
+
+# check edges
+```{r}
+# check the distribution first
+summary(edgelist$Weight)
+hist(edgelist$Weight, breaks = 50)
+
+# .3 threshold 
+edgelist_filtered <- edgelist %>% filter(Weight > 0.3)  
+```
+
+
+# network
+```{r}
+# seed
+set.seed(0)
+
+# remove zero edges
+tmp <- edgelist_filtered %>% 
+  filter(Weight > 0)
+
+# generate graph object
+g <- graph_from_data_frame(
+  tmp,
+  directed = FALSE,
+  vertices = data.frame(teams)
+  )
+
+# add weights and color
+E(g)$weight <- E(g)$Weight
+E(g)$color <- ifelse(E(g)$weight > mean(E(g)$weight), 'red', 'grey')
+
+# run the algorithm
+cl <- cluster_louvain(g)
+
+# plot
+plot(cl, g, 
+     vertex.label.color = "black", 
+     vertex.label.cex = 0.8,
+     edge.width = E(g)$weight * 10, # Scaling weight for visibility
+     main = "NBA Betting Clusters")
+
+
+```
+
+## ggraph plot
+
+```{r}
+# seed
+set.seed(0)
+
+# add as a vertex for total team holdings
+teamVolume <- topHolders %>%
+  group_by(team) %>%
+  summarise(volume = sum(total_amount, na.rm = TRUE))
+V(g)$volume <- teamVolume$volume[match(V(g)$name, teamVolume$team)]
+V(g)$community <- as.factor(membership(cl))
+
+# unique holder count
+teamHolders <- holderDat %>%
+  group_by(team) %>%
+  summarise(n_holders = n_distinct(proxyWallet))
+
+V(g)$volume   <- teamVolume$volume[match(V(g)$name, teamVolume$team)]
+V(g)$n_holders <- teamHolders$n_holders[match(V(g)$name, teamHolders$team)]
+V(g)$community <- as.factor(membership(cl))
+
+p <- ggraph(g, layout = 'stress') +  # Draw the edges
+  geom_edge_link(aes(width = weight), alpha = 0.15, color = '#a1a1a1') +
+  # geom_edge_link(aes(width = weight, alpha=weight), color = '#a1a1a1') +
+    # scale_edge_alpha(range = c(0, 0.2)) +  # make all edges very faint
+
+  # Draw the nodes and color them by community
+  geom_node_point(aes(color = community, size = volume)) + 
+  # Add team names
+  geom_node_text(aes(label = name), repel = TRUE, size = 4, fontface = 'bold') +
+  # Styling
+  # scale_color_brewer(palette = "Set1") + # Nice distinct colors
+  scale_color_manual(values = cslPal) +
+  scale_size_continuous(range = c(5, 10)) +
+  
+  theme_graph() +
+  labs(title = 'NBA Polymarket Betting Clusters',
+       subtitle = 'Using Jaccard Similarity to Reveal the Behavioral Silos of Prediction Markets',
+       # caption = '2026 Playoffs Week 1',
+       color = NULL,
+       size = NULL) +
+  theme(
+    legend.position = 'none'
+  )
+
+# save to file
+# png('../figures/p1.png', units = 'in', width = 8, height = 6, res = 750)
+# plot(p)
+# dev.off()
+library(svglite)
+ggsave('../figures/p1.svg',
+       plot = p,
+       width = 12, 
+       height = 6,
+       device = svglite)
+```
+
+
+# better typology
+
+```{r}
+# summarize into typologies
+wallet_summary <- holders %>%
+  group_by(proxyWallet) %>%
+  summarise(
+    n_teams = n_distinct(team),
+    n_games = n_distinct(slug),
+    total_amount = sum(amount),
+    .groups = "drop"
+  ) %>%
+  mutate(type = case_when(
+    n_teams == 1 & n_games == 1 ~ "one-time",
+    n_teams == 1 ~ "loyalist",
+    n_teams <= 3 ~ "casual diversifier",
+    TRUE ~ "active trader"
+  ))
+
+wallet_summary %>% count(type) %>% mutate(pct = n/sum(n))
+wallet_summary %>%
+  group_by(type) %>%
+  summarise(
+    total_volume = sum(total_amount),
+    pct_volume = sum(total_amount) / sum(wallet_summary$total_amount)
+  )
+
+# get community membership per team
+community_df <- data.frame(
+  team = V(g)$name,
+  community = as.character(V(g)$community)
+)
+
+# join with holder data and wallet types
+holderDat %>%
+  left_join(community_df, by = "team") %>%
+  left_join(wallet_summary %>% select(proxyWallet, type), by = "proxyWallet") %>%
+  group_by(community, type) %>%
+  summarise(n = n_distinct(proxyWallet), .groups = "drop") %>%
+  group_by(community) %>%
+  mutate(pct = n / sum(n))
+
+```
+
+# n unique wallets
+```{r}
+
+# distinct wallets
+n_distinct(holders$proxyWallet)
+
+holders %>%
+  summarise(
+    n_unique_wallets = n_distinct(proxyWallet),
+    n_games = n_distinct(slug),
+    n_teams = n_distinct(team),
+    total_volume = sum(amount, na.rm = TRUE)
+  )
+```
+
+
